@@ -1,0 +1,7 @@
+.{
+    .name = .vpnsw,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.16.0",
+    .paths = .{""},
+    .fingerprint = 0x53b56a6e0873f3ca,
+}

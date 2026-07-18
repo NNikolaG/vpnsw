@@ -103,6 +103,7 @@ vpnsw status         # ko je gore, na kojim portovima
 vpnsw down acme      # ili: vpnsw down --all
 vpnsw logs acme -f   # debug konekcije
 vpnsw pass acme      # zameni lozinku u Keychain-u
+vpnsw help           # pregled komandi + prvi koraci (za nove korisnike)
 ```
 
 ### Browser

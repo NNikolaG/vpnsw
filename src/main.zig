@@ -13,6 +13,9 @@ const embedded_entrypoint = @embedFile("docker/entrypoint.sh");
 const usage =
     \\vpnsw — paralelni klijentski VPN-ovi u kontejnerima
     \\
+    \\Svi VPN-ovi su aktivni istovremeno, svaki u svom kontejneru; na localhost
+    \\dobijaš SOCKS5 proxy (browser/SSH) i TCP forwarde (DB klijenti, RDP).
+    \\
     \\Komande:
     \\  up <klijent>         podigni VPN za klijenta (pita za lozinku/OTP)
     \\  down <klijent>       spusti VPN za klijenta
@@ -24,6 +27,36 @@ const usage =
     \\  pac                  generiši ~/.config/vpnsw/proxy.pac za browser
     \\  ssh-config           generiši ~/.config/vpnsw/ssh_config
     \\  build-image          (re)builduj docker image vpnsw:latest
+    \\  help                 ovaj pregled + prvi koraci
+    \\
+;
+
+const quick_start =
+    \\Prvi koraci:
+    \\  1. Dodaj klijenta: ~/.config/vpnsw/clients/<ime>.zon, npr.
+    \\
+    \\       .{
+    \\           .name = "acme",
+    \\           .vpn = .{
+    \\               .protocol = .fortinet,          // openvpn | wireguard | fortinet | gp | gp_saml | anyconnect
+    \\               .server = "vpn.acme.com:443",
+    \\               .username = "nikola",
+    \\           },
+    \\           .socks_port = 1081,                 // jedinstven po klijentu
+    \\           .forwards = .{
+    \\               .{ .local = 15433, .remote = "10.0.5.12:1433" },
+    \\           },
+    \\           .hosts = .{ "*.acme.local", "10.0.5.0/24" },
+    \\       }
+    \\
+    \\  2. `vpnsw up acme` — prvi put pita lozinku (čuva se u Keychain), pa OTP.
+    \\     Za gp_saml se umesto toga otvori Microsoft login u browseru.
+    \\  3. Browser: `vpnsw pac` pa u browseru podesi PAC URL (file://...).
+    \\     SSH: `vpnsw ssh-config` pa Include u ~/.ssh/config.
+    \\     DB/RDP: konektuj se na 127.0.0.1:<forward port>.
+    \\
+    \\Ako veza padne, `vpnsw status` pokaže PALO — novi `vpnsw up` (novi OTP).
+    \\Detalji i svi primeri: README.md u repou.
     \\
 ;
 
@@ -44,6 +77,10 @@ pub fn main(init: std.process.Init) !void {
     const cmd = args[1];
     const rest = args[2..];
 
+    if (std.mem.eql(u8, cmd, "help") or std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h")) {
+        term.print(ctx.io, "{s}\n{s}", .{ usage, quick_start });
+        return;
+    }
     if (std.mem.eql(u8, cmd, "list")) return cmdList(ctx);
     if (std.mem.eql(u8, cmd, "status")) return cmdStatus(ctx);
     if (std.mem.eql(u8, cmd, "up")) return cmdUp(ctx, requireName(rest));

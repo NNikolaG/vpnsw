@@ -18,7 +18,7 @@ lozinkom+OTP), `gp_saml` (GlobalProtect sa Azure AD / Microsoft SAML SSO),
 ## Instalacija
 
 ```sh
-sudo curl -fsSL https://github.com/nnikolagutic/vpnsw/releases/latest/download/vpnsw \
+sudo curl -fsSL https://github.com/NNikolaG/vpnsw/releases/latest/download/vpnsw \
      -o /usr/local/bin/vpnsw && sudo chmod +x /usr/local/bin/vpnsw
 ```
 

@@ -138,10 +138,13 @@ fn cmdUp(ctx: Ctx, name: []const u8) !void {
     const cname = try docker.containerName(ctx, name);
     _ = try docker.run(ctx, &.{ "docker", "rm", "-f", cname });
 
-    // kredencijali se prikupljaju PRE pokretanja kontejnera
+    // tajne se prikupljaju PRE pokretanja kontejnera
     var pass: []const u8 = "";
     var otp: []const u8 = "";
-    if (client.vpn.protocol.needsCredentials()) {
+    var saml: ?SamlResult = null;
+    if (client.vpn.protocol.usesSaml()) {
+        saml = try samlAuthenticate(ctx, client);
+    } else if (client.vpn.protocol.needsCredentials()) {
         pass = (try keychain.get(ctx, name)) orelse blk: {
             const p = try term.promptHidden(ctx.io, ctx.arena, "Lozinka (čuva se u Keychain): ");
             try keychain.set(ctx, name, p);
@@ -154,12 +157,12 @@ fn cmdUp(ctx: Ctx, name: []const u8) !void {
 
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(ctx.arena, &.{
-        "docker",       "run",
-        "-d",           "--name",
-        cname,          "--cap-add",
-        "NET_ADMIN",    "--device",
-        "/dev/net/tun", "--restart",
-        "no",           "-p",
+        "docker",                                                                      "run",
+        "-d",                                                                          "--name",
+        cname,                                                                         "--cap-add",
+        "NET_ADMIN",                                                                   "--device",
+        "/dev/net/tun",                                                                "--restart",
+        "no",                                                                          "-p",
         try std.fmt.allocPrint(ctx.arena, "127.0.0.1:{d}:1080", .{client.socks_port}),
     });
     for (client.forwards) |f| {
@@ -173,6 +176,13 @@ fn cmdUp(ctx: Ctx, name: []const u8) !void {
         "-e", try std.fmt.allocPrint(ctx.arena, "VPN_USERNAME={s}", .{client.vpn.username}),
         "-e", try std.fmt.allocPrint(ctx.arena, "OTP_MODE={s}", .{@tagName(client.vpn.otp_mode)}),
     });
+    // gp_saml: gateway host + cert fingerprint iz SAML auth-a (cookie ide kroz FIFO)
+    if (saml) |s| {
+        try argv.appendSlice(ctx.arena, &.{
+            "-e", try std.fmt.allocPrint(ctx.arena, "VPN_HOST={s}", .{s.host}),
+            "-e", try std.fmt.allocPrint(ctx.arena, "VPN_FINGERPRINT={s}", .{s.fingerprint}),
+        });
+    }
     if (client.forwards.len > 0) {
         var fwd: std.ArrayList(u8) = .empty;
         for (client.forwards, 0..) |f, i| {
@@ -194,8 +204,11 @@ fn cmdUp(ctx: Ctx, name: []const u8) !void {
     const run_res = try docker.run(ctx, argv.items);
     if (!run_res.ok) fail("docker run nije uspeo:\n{s}", .{run_res.stderr});
 
-    if (client.vpn.protocol.needsCredentials()) {
-        try sendCredentials(ctx, cname, pass, otp);
+    if (saml) |s| {
+        // u kontejner ide samo cookie (jedan red) — host/fingerprint su već u env-u
+        try sendToFifo(ctx, cname, try std.fmt.allocPrint(ctx.arena, "{s}\n", .{s.cookie}));
+    } else if (client.vpn.protocol.needsCredentials()) {
+        try sendToFifo(ctx, cname, try std.fmt.allocPrint(ctx.arena, "{s}\n{s}\n", .{ pass, otp }));
     }
 
     term.print(ctx.io, "povezujem se", .{});
@@ -223,9 +236,80 @@ fn resolveConfigPath(ctx: Ctx, raw: []const u8) ![]const u8 {
     return path;
 }
 
-/// Entrypoint u kontejneru čeka kredencijale na FIFO /run/creds —
-/// sačekaj da se FIFO pojavi pa upiši "lozinka\notp\n" kroz docker exec.
-fn sendCredentials(ctx: Ctx, cname: []const u8, pass: []const u8, otp: []const u8) !void {
+// --------------------------------------------------------------- gp_saml (SAML)
+
+const SamlResult = struct {
+    /// GP auth cookie (npr. prelogin/portal-userauthcookie) — tajna, ide kroz FIFO
+    cookie: []const u8,
+    /// gateway host na koji se openconnect u kontejneru kači
+    host: []const u8,
+    /// SHA fingerprint server cert-a (--servercert), prazno ako ga openconnect ne vrati
+    fingerprint: []const u8,
+};
+
+/// GlobalProtect + Azure AD/SAML: login se mora odraditi na HOSTU (browser +
+/// number-matching MFA u Microsoft Authenticator-u). `openconnect --authenticate`
+/// ne diže tunel — samo ispiše COOKIE/HOST/FINGERPRINT blok koji potom ubacimo u
+/// kontejner. Zato openconnect mora i na host macOS-u (`brew install openconnect`).
+fn samlAuthenticate(ctx: Ctx, client: config.Client) !SamlResult {
+    if (client.vpn.server.len == 0) fail("gp_saml zahteva .vpn.server (GP portal/gateway)", .{});
+    term.print(ctx.io,
+        \\SAML login za "{s}": otvaram browser za Microsoft prijavu.
+        \\Potvrdi prikazani broj u Microsoft Authenticator aplikaciji...
+        \\
+    , .{client.name});
+
+    // openconnect --authenticate piše COOKIE/HOST/FINGERPRINT na stdout; hvatamo
+    // ga u privremeni fajl (stderr/stdin ostaju nasleđeni za cert/SAML prompte).
+    const cache_dir = try std.fs.path.join(ctx.arena, &.{ ctx.home, ".cache", "vpnsw" });
+    var dir = try std.Io.Dir.cwd().createDirPathOpen(ctx.io, cache_dir, .{});
+    defer dir.close(ctx.io);
+    const fname = try std.fmt.allocPrint(ctx.arena, "saml-{s}.env", .{client.name});
+    const out_file = try dir.createFile(ctx.io, fname, .{ .read = true });
+    defer {
+        out_file.close(ctx.io);
+        dir.deleteFile(ctx.io, fname) catch {};
+    }
+
+    const argv: []const []const u8 = &.{
+        "openconnect",             "--protocol=gp",
+        "--user",                  client.vpn.username,
+        "--external-browser=open", "--authenticate",
+        client.vpn.server,
+    };
+    const code = docker.runStdoutToFile(ctx, argv, out_file) catch |err| switch (err) {
+        error.FileNotFound => fail("openconnect nije nađen na hostu — instaliraj: brew install openconnect", .{}),
+        else => return err,
+    };
+    if (code != 0) fail("SAML login nije uspeo (openconnect izašao sa kodom {d})", .{code});
+
+    const blob = try dir.readFileAllocOptions(ctx.io, fname, ctx.arena, .limited(64 * 1024), .of(u8), 0);
+    const cookie = extractVar(blob, "COOKIE") orelse
+        fail("openconnect nije vratio COOKIE — SAML login verovatno prekinut/neuspeo", .{});
+    return .{
+        .cookie = cookie,
+        .host = extractVar(blob, "HOST") orelse client.vpn.server,
+        .fingerprint = extractVar(blob, "FINGERPRINT") orelse "",
+    };
+}
+
+/// Izvuče vrednost iz `KEY='vrednost'` reda (format `openconnect --authenticate`).
+fn extractVar(blob: []const u8, key: []const u8) ?[]const u8 {
+    var it = std.mem.tokenizeScalar(u8, blob, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \r\t");
+        if (line.len <= key.len) continue;
+        if (!std.mem.startsWith(u8, line, key)) continue;
+        if (line[key.len] != '=') continue;
+        return std.mem.trim(u8, line[key.len + 1 ..], "'\"");
+    }
+    return null;
+}
+
+/// Entrypoint u kontejneru čeka tajnu na FIFO /run/creds (kredencijali ili SAML
+/// cookie) — sačekaj da se FIFO pojavi pa upiši `input` kroz docker exec, tako
+/// da tajna nikad ne završi u env varijablama ni u `docker inspect` izlazu.
+fn sendToFifo(ctx: Ctx, cname: []const u8, input: []const u8) !void {
     var tries: u32 = 0;
     const ready = while (tries < 30) : (tries += 1) {
         const probe = try docker.run(ctx, &.{ "docker", "exec", cname, "test", "-p", "/run/creds" });
@@ -235,15 +319,14 @@ fn sendCredentials(ctx: Ctx, cname: []const u8, pass: []const u8, otp: []const u
         }
         sleepMs(ctx, 500);
     } else false;
-    if (!ready) fail("kontejner nije zatražio kredencijale — vidi `vpnsw logs {s}`", .{cname["vpnsw-".len..]});
+    if (!ready) fail("kontejner nije zatražio tajnu — vidi `vpnsw logs {s}`", .{cname["vpnsw-".len..]});
 
-    const input = try std.fmt.allocPrint(ctx.arena, "{s}\n{s}\n", .{ pass, otp });
     const ok = try docker.runWithStdin(
         ctx,
         &.{ "docker", "exec", "-i", cname, "sh", "-c", "cat > /run/creds" },
         input,
     );
-    if (!ok) fail("slanje kredencijala nije uspelo — vidi `vpnsw logs`", .{});
+    if (!ok) fail("slanje tajne kontejneru nije uspelo — vidi `vpnsw logs`", .{});
 }
 
 /// Konekcija je zdrava kad gost proradi (entrypoint ga diže tek pošto tunel proradi).
@@ -369,4 +452,20 @@ fn cmdBuildImage(ctx: Ctx) !void {
 test {
     _ = config;
     _ = generate;
+}
+
+test "extractVar parsira openconnect --authenticate izlaz" {
+    const blob =
+        \\COOKIE='authcookie=abc123; portal-userauthcookie=xyz'
+        \\HOST='gp.contoso.com/gateway'
+        \\CONNECT_URL='https://gp.contoso.com'
+        \\FINGERPRINT='pin-sha256:AAAA'
+        \\
+    ;
+    try std.testing.expectEqualStrings("authcookie=abc123; portal-userauthcookie=xyz", extractVar(blob, "COOKIE").?);
+    try std.testing.expectEqualStrings("gp.contoso.com/gateway", extractVar(blob, "HOST").?);
+    try std.testing.expectEqualStrings("pin-sha256:AAAA", extractVar(blob, "FINGERPRINT").?);
+    // CONNECT_URL ne sme da se zameni za COOKIE (prefiks-test mora da gleda '=')
+    try std.testing.expect(extractVar(blob, "CONNECT") == null);
+    try std.testing.expect(extractVar(blob, "MISSING") == null);
 }

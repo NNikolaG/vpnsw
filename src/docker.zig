@@ -50,6 +50,23 @@ pub fn runWithStdin(ctx: Ctx, argv: []const []const u8, input: []const u8) !bool
     };
 }
 
+/// Pokrene komandu sa nasleđenim stdin/stderr, a stdout preusmeri u `out_file`.
+/// Za `openconnect --authenticate`: browser/cert prompti idu na stderr (vidljivi
+/// korisniku), a COOKIE/HOST/FINGERPRINT blok na stdout (hvatamo ga u fajl).
+pub fn runStdoutToFile(ctx: Ctx, argv: []const []const u8, out_file: std.Io.File) !u8 {
+    var child = try std.process.spawn(ctx.io, .{
+        .argv = argv,
+        .stdin = .inherit,
+        .stdout = .{ .file = out_file },
+        .stderr = .inherit,
+    });
+    const term = try child.wait(ctx.io);
+    return switch (term) {
+        .exited => |code| code,
+        else => 1,
+    };
+}
+
 pub fn containerName(ctx: Ctx, client: []const u8) ![]u8 {
     return std.fmt.allocPrint(ctx.arena, "vpnsw-{s}", .{client});
 }

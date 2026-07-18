@@ -15,14 +15,28 @@ log() { echo "[vpnsw] $*"; }
 
 PASS=""
 OTP=""
-if [ "$VPN_TYPE" != "wireguard" ]; then
-    mkfifo /run/creds
-    log "čekam kredencijale na /run/creds ..."
-    # jedan open, dva reada — pošiljalac šalje "lozinka\notp\n" u jednom streamu
-    { IFS= read -r PASS; IFS= read -r OTP; } < /run/creds
-    rm -f /run/creds
-    log "kredencijali primljeni"
-fi
+COOKIE=""
+case "$VPN_TYPE" in
+    wireguard)
+        : # wireguard nema interaktivni auth
+        ;;
+    gp_saml)
+        # SAML auth je već odrađen na hostu — stiže samo cookie (jedan red)
+        mkfifo /run/creds
+        log "čekam SAML cookie na /run/creds ..."
+        IFS= read -r COOKIE < /run/creds
+        rm -f /run/creds
+        log "cookie primljen"
+        ;;
+    *)
+        mkfifo /run/creds
+        log "čekam kredencijale na /run/creds ..."
+        # jedan open, dva reada — pošiljalac šalje "lozinka\notp\n" u jednom streamu
+        { IFS= read -r PASS; IFS= read -r OTP; } < /run/creds
+        rm -f /run/creds
+        log "kredencijali primljeni"
+        ;;
+esac
 
 # snapshot interfejsa PRE podizanja VPN-a — kernel u kontejneru već ima
 # default uređaje (tunl0, sit0...) koji bi lažno prošli kao "tunel je gore"
@@ -66,6 +80,14 @@ case "$VPN_TYPE" in
             --passwd-on-stdin \
             --non-inter \
             "$VPN_SERVER" &
+        VPN_PID=$!
+        ;;
+    gp_saml)
+        # SAML cookie dobijen na hostu — openconnect samo diže tunel sa njim.
+        VPN_HOST="${VPN_HOST:?VPN_HOST je obavezan za gp_saml}"
+        set -- --protocol=gp --cookie-on-stdin --non-inter
+        [ -n "${VPN_FINGERPRINT:-}" ] && set -- "$@" --servercert "$VPN_FINGERPRINT"
+        printf '%s\n' "$COOKIE" | openconnect "$@" "$VPN_HOST" &
         VPN_PID=$!
         ;;
     *)

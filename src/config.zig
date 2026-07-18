@@ -6,14 +6,25 @@ pub const VpnProtocol = enum {
     wireguard,
     fortinet,
     gp,
+    /// GlobalProtect sa Azure AD / Microsoft SAML SSO (browser + number-matching
+    /// MFA). Login se radi na hostu (openconnect --authenticate), a u kontejner
+    /// ide samo dobijeni cookie — nema lozinke ni OTP-a. Vidi entrypoint.sh.
+    gp_saml,
     anyconnect,
 
     pub fn needsConfigFile(self: VpnProtocol) bool {
         return self == .openvpn or self == .wireguard;
     }
 
+    /// Da li se na hostu prikuplja lozinka (Keychain) + OTP. gp_saml ne — on
+    /// koristi SAML cookie umesto lozinke; wireguard nema interaktivni auth.
     pub fn needsCredentials(self: VpnProtocol) bool {
-        return self != .wireguard;
+        return self != .wireguard and self != .gp_saml;
+    }
+
+    /// gp_saml: SAML login na hostu daje cookie koji se prosleđuje kontejneru.
+    pub fn usesSaml(self: VpnProtocol) bool {
+        return self == .gp_saml;
     }
 };
 
@@ -167,6 +178,30 @@ test "parse minimal client" {
     try std.testing.expectEqual(@as(u16, 1081), c.socks_port);
     try std.testing.expectEqual(@as(usize, 1), c.forwards.len);
     try std.testing.expectEqual(OtpMode.separate, c.vpn.otp_mode);
+}
+
+test "gp_saml ne traži kredencijale i nije config-file protokol" {
+    try std.testing.expect(!VpnProtocol.gp_saml.needsCredentials());
+    try std.testing.expect(!VpnProtocol.gp_saml.needsConfigFile());
+    try std.testing.expect(VpnProtocol.gp_saml.usesSaml());
+    // ostali openconnect protokoli i dalje traže kredencijale
+    try std.testing.expect(VpnProtocol.gp.needsCredentials());
+    try std.testing.expect(!VpnProtocol.gp.usesSaml());
+}
+
+test "parse gp_saml client" {
+    const src: [:0]const u8 =
+        \\.{
+        \\    .name = "contoso",
+        \\    .vpn = .{ .protocol = .gp_saml, .server = "gp.contoso.com", .username = "nikola@contoso.com" },
+        \\    .socks_port = 1082,
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const c = try std.zon.parse.fromSliceAlloc(Client, arena.allocator(), src, null, .{});
+    try std.testing.expectEqual(VpnProtocol.gp_saml, c.vpn.protocol);
+    try std.testing.expect(!c.vpn.protocol.needsCredentials());
 }
 
 test "port collision detected" {

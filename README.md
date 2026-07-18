@@ -15,17 +15,29 @@ lozinkom+OTP), `gp_saml` (GlobalProtect sa Azure AD / Microsoft SAML SSO),
 [openconnect](https://www.infradead.org/openconnect/)-a, pa proprietary klijenti
 (FortiClient, GlobalProtect...) nisu potrebni.
 
-## Zahtevi
+## Instalacija
+
+```sh
+sudo curl -fsSL https://github.com/nnikolagutic/vpnsw/releases/latest/download/vpnsw \
+     -o /usr/local/bin/vpnsw && sudo chmod +x /usr/local/bin/vpnsw
+```
+
+Binarni je universal (Apple Silicon + Intel) i samodovoljan — pored njega treba
+samo Docker (OrbStack/Docker Desktop); Docker image se builduje sam pri prvom
+`vpnsw up`. Za `gp_saml` klijente još i `openconnect` na hostu
+(`brew install openconnect`) — SAML login traži browser, pa se radi na macOS-u,
+ne u kontejneru.
+
+## Build iz koda
 
 - macOS, [Zig](https://ziglang.org) 0.16+, Docker (OrbStack/Docker Desktop)
-- za `gp_saml`: `openconnect` i na hostu (`brew install openconnect`) — SAML login
-  traži browser, pa se radi na macOS-u, ne u kontejneru
-
-## Build
 
 ```sh
 zig build
 # binarni je u zig-out/bin/vpnsw — dodaj ga u PATH po želji
+
+zig build release
+# release binarni (arm64 + x86_64 + universal) u zig-out/release/
 ```
 
 Docker image se builduje automatski pri prvom `up` (ili ručno: `vpnsw build-image`).
